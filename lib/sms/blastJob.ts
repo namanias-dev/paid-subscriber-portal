@@ -235,22 +235,40 @@ export async function drainBlastJob(): Promise<BlastDrainResult> {
     };
   }
 
-  const registerUrl = (job.register_url || "https://www.namanias.com/webinars").trim();
+  const registerUrl = (job.register_url || "").trim();
+  const audienceType =
+    (typeof job.meta.audience_type === "string" && job.meta.audience_type) ||
+    (phase === "test" ? "person" : "leads");
+  const triggerEvent =
+    (typeof job.meta.trigger_event === "string" && job.meta.trigger_event) ||
+    "manual_sms_blast";
+
   const recipients = rows.map((r) => {
-    const first = safeFirstName(String(r.first_name || ""));
+    const stored =
+      r.variables && typeof r.variables === "object" && !Array.isArray(r.variables)
+        ? (r.variables as Record<string, string | number | null | undefined>)
+        : {};
+    const first = safeFirstName(String(stored.first_name || r.first_name || ""));
+    const variables: Record<string, string | number | null | undefined> = {
+      ...stored,
+      first_name: first,
+      name: first,
+    };
+    // Promo templates with a free-text register slot; payment templates keep
+    // their own login_url default from the variable store / config.
+    if (registerUrl) {
+      if (variables["#var#"] == null || variables["#var#"] === "") variables["#var#"] = registerUrl;
+      if (variables.login_url == null || variables.login_url === "") variables.login_url = registerUrl;
+    }
     return {
       mobile: String(r.mobile),
       normalized: String(r.normalized_mobile || r.mobile),
-      variables: {
-        first_name: first,
-        name: first,
-        // DLT body uses literal {#var#} for the register URL slot.
-        "#var#": registerUrl,
-        login_url: registerUrl,
+      variables,
+      relatedEntity: {
+        ...(r.lead_id ? { lead_id: String(r.lead_id) } : {}),
+        ...(stored.payment_id ? { payment_id: String(stored.payment_id) } : {}),
+        student_name: first,
       },
-      relatedEntity: r.lead_id
-        ? { lead_id: String(r.lead_id), student_name: first }
-        : { student_name: first },
       _rowId: String(r.id),
     };
   });
@@ -263,11 +281,11 @@ export async function drainBlastJob(): Promise<BlastDrainResult> {
     })),
     templateId: job.template_id,
     sentBy: { type: "ADMIN", userId: "sms-blast-cron" },
-    audienceType: phase === "test" ? "person" : "leads",
+    audienceType,
     allowRecentOverride: true,
     bypassPromoQuietHours: false,
     campaignId: job.campaign_id,
-    triggerEvent: "manual_webinar_promo_blast",
+    triggerEvent,
   });
 
   // sendBatch does not return per-recipient log ids — reconcile the claimed chunk
