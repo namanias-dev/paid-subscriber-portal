@@ -11,7 +11,8 @@ import { fireAutomationEvent } from "@/lib/journey-automation/events";
 import { drainPromoQueue, hasDuePromoQueueWork } from "@/lib/sms/promoQueue";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+/** 300s so a manual blast chunk (~200 personalized sends) finishes inside one cron tick. */
+export const maxDuration = 300;
 
 /**
  * Hourly (IST top-of-hour) SMS scheduler. ALL jobs no-op unless their auto-rule
@@ -334,6 +335,24 @@ async function run(req: Request) {
       result.promo_skipped = 0;
       result.promo_failed = 0;
     }
+
+    // ---- manual marketing blast (test-then-bulk) ----
+    // Uses sendBatch so remessage is allowed; paused after test for delivery review.
+    // Loop chunks for most of the 300s function budget — personalized first_name
+    // cannot be one JustGoSMS PUSH-BULK call, but one cron tick can still fire
+    // thousands of concurrent per-recipient sends.
+    try {
+      const { drainBlastJobBudget } = await import("@/lib/sms/blastJob");
+      const blast = await drainBlastJobBudget({ budgetMs: 270_000, maxRounds: 40 });
+      result.blast_ran = blast.ran ? 1 : 0;
+      result.blast_claimed = blast.claimed;
+      result.blast_sent = blast.sent;
+      result.blast_failed = blast.failed;
+      result.blast_rounds = blast.rounds || 0;
+      if (blast.reason) notesState.blast = blast.reason;
+      if (blast.campaignId) notesState.blast_campaign = blast.campaignId;
+      if (blast.jobStatus) notesState.blast_status = blast.jobStatus;
+    } catch { /* non-fatal */ }
 
     return NextResponse.json({ ok: true, istHour, result, notes: notesState, ts: Date.now() });
   } catch (e) {
