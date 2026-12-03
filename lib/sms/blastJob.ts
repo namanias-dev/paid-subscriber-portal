@@ -83,6 +83,18 @@ async function markJob(id: string, patch: Record<string, unknown>): Promise<void
     .eq("id", id);
 }
 
+/** DLT-safe first name: ASCII letters only, max 20 chars. */
+function safeFirstName(raw: string): string {
+  const cleaned = String(raw || "")
+    .normalize("NFKD")
+    .replace(/[^\x20-\x7E]/g, "") // strip non-ASCII (emoji / Indic scripts break GSM/DLT)
+    .replace(/[^A-Za-z\s'-]/g, " ")
+    .trim()
+    .split(/\s+/)[0] || "";
+  const out = cleaned.slice(0, 20);
+  return out || "Aspirant";
+}
+
 async function finishRecipients(
   ids: string[],
   patch: { status: "sent" | "failed" | "skipped"; skip_reason?: string | null; last_error?: string | null; log_id?: string | null },
@@ -95,6 +107,23 @@ async function finishRecipients(
     .update({
       ...patch,
       finished_at: new Date().toISOString(),
+    })
+    .in("id", ids);
+}
+
+/** Put claimed rows back to pending after a preflight abort so clean numbers retry. */
+async function resetRecipientsPending(ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  const db = getSupabaseAdmin();
+  if (!db) return;
+  await db
+    .from("sms_blast_recipients")
+    .update({
+      status: "pending",
+      claimed_at: null,
+      finished_at: null,
+      skip_reason: null,
+      last_error: null,
     })
     .in("id", ids);
 }
@@ -202,9 +231,10 @@ export async function drainBlastJob(): Promise<BlastDrainResult> {
 
   const registerUrl = (job.register_url || "https://www.namanias.com/webinars").trim();
   const recipients = rows.map((r) => {
-    const first = String(r.first_name || "").trim() || "Aspirant";
+    const first = safeFirstName(String(r.first_name || ""));
     return {
       mobile: String(r.mobile),
+      normalized: String(r.normalized_mobile || r.mobile),
       variables: {
         first_name: first,
         name: first,
@@ -234,29 +264,38 @@ export async function drainBlastJob(): Promise<BlastDrainResult> {
     triggerEvent: "manual_webinar_promo_blast",
   });
 
-  // sendBatch does not return per-recipient ids — mark the whole claimed chunk
-  // from aggregate outcome. Individual sms_logs carry campaign_id for audit.
-  const rowIds = recipients.map((r) => r._rowId);
+  // sendBatch does not return per-recipient log ids — reconcile the claimed chunk
+  // from aggregate + violation list. Individual sms_logs still carry campaign_id.
+  const byNorm = new Map(recipients.map((r) => [r.normalized.replace(/\D/g, "").slice(-10), r._rowId]));
   if (batch.aborted) {
-    await finishRecipients(rowIds, {
-      status: "failed",
-      last_error: batch.abortReason || "batch_aborted",
-    });
+    // Hard preflight abort: quarantine only violators; re-queue the clean remainder
+    // so one bad first_name cannot burn a whole chunk.
+    const violatorIds = new Set<string>();
+    for (const v of batch.violations || []) {
+      const id = byNorm.get(String(v.mobile || "").replace(/\D/g, "").slice(-10));
+      if (id) {
+        violatorIds.add(id);
+        await finishRecipients([id], {
+          status: "skipped",
+          skip_reason: `${v.reason}:${v.detail}`.slice(0, 240),
+        });
+      }
+    }
+    const retryIds = recipients.map((r) => r._rowId).filter((id) => !violatorIds.has(id));
+    if (retryIds.length) await resetRecipientsPending(retryIds);
   } else if (batch.sent > 0 && batch.failed === 0 && Object.keys(batch.skipped).length === 0) {
-    await finishRecipients(rowIds, { status: "sent" });
+    await finishRecipients(recipients.map((r) => r._rowId), { status: "sent" });
   } else {
-    // Mixed / partial: mark sent when anything went out; leave detail on job meta.
-    // Failed screening is recorded as skipped with a summary reason.
     const skipKeys = Object.keys(batch.skipped);
     if (batch.sent > 0) {
-      await finishRecipients(rowIds, { status: "sent" });
+      await finishRecipients(recipients.map((r) => r._rowId), { status: "sent" });
     } else if (skipKeys.length) {
-      await finishRecipients(rowIds, {
+      await finishRecipients(recipients.map((r) => r._rowId), {
         status: "skipped",
         skip_reason: skipKeys.map((k) => `${k}:${batch.skipped[k]}`).join(","),
       });
     } else {
-      await finishRecipients(rowIds, {
+      await finishRecipients(recipients.map((r) => r._rowId), {
         status: "failed",
         last_error: "batch_failed",
       });
