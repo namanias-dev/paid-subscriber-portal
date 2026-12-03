@@ -335,6 +335,20 @@ async function run(req: Request) {
       result.promo_failed = 0;
     }
 
+    // ---- manual marketing blast (test-then-bulk) ----
+    // Uses sendBatch so remessage is allowed; paused after test for delivery review.
+    try {
+      const { drainBlastJob } = await import("@/lib/sms/blastJob");
+      const blast = await drainBlastJob();
+      result.blast_ran = blast.ran ? 1 : 0;
+      result.blast_claimed = blast.claimed;
+      result.blast_sent = blast.sent;
+      result.blast_failed = blast.failed;
+      if (blast.reason) notesState.blast = blast.reason;
+      if (blast.campaignId) notesState.blast_campaign = blast.campaignId;
+      if (blast.jobStatus) notesState.blast_status = blast.jobStatus;
+    } catch { /* non-fatal */ }
+
     return NextResponse.json({ ok: true, istHour, result, notes: notesState, ts: Date.now() });
   } catch (e) {
     return NextResponse.json({ ok: false, error: (e as Error).message }, { status: 500 });

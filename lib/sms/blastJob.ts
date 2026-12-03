@@ -1,0 +1,313 @@
+/**
+ * Manual SMS blast processor — test-then-bulk marketing sends via cron.
+ *
+ * Uses the same {@link sendBatch} path as Mission Control (caps, opt-outs,
+ * DLT/GSM guards, insert-then-send). Unlike sms_promo_queue drain, this does
+ * NOT lifetime-skip recipients who already received the template — matching
+ * the Nov 27 marketing blast remessage behaviour.
+ *
+ * Only claims inside the promo quiet-hours window so a promotional template
+ * is never deferred into sms_promo_queue (which would lifetime-skip remessages).
+ */
+import { getSupabaseAdmin } from "../supabase";
+import { getSettings, getTemplate } from "./store";
+import { isPromoTemplate, isWithinPromoWindow } from "./promoQuietHours";
+import { sendBatch } from "./service";
+
+export type BlastJobStatus = "pending" | "testing" | "running" | "paused" | "done" | "cancelled";
+export type BlastPhase = "test" | "bulk";
+
+export interface BlastJobRow {
+  id: string;
+  name: string;
+  template_id: string;
+  campaign_id: string;
+  status: BlastJobStatus;
+  register_url: string | null;
+  chunk_size: number;
+  meta: Record<string, unknown>;
+}
+
+export interface BlastDrainResult {
+  ran: boolean;
+  reason?: string;
+  jobId?: string;
+  campaignId?: string;
+  phase?: BlastPhase;
+  claimed: number;
+  sent: number;
+  failed: number;
+  skipped: Record<string, number>;
+  mode?: string;
+  jobStatus?: BlastJobStatus;
+}
+
+function asJob(row: Record<string, unknown>): BlastJobRow {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    template_id: String(row.template_id),
+    campaign_id: String(row.campaign_id),
+    status: row.status as BlastJobStatus,
+    register_url: (row.register_url as string) ?? null,
+    chunk_size: Math.max(1, Number(row.chunk_size) || 120),
+    meta: (row.meta as Record<string, unknown>) || {},
+  };
+}
+
+async function activeJob(): Promise<BlastJobRow | null> {
+  const db = getSupabaseAdmin();
+  if (!db) return null;
+  const { data } = await db
+    .from("sms_blast_jobs")
+    .select("*")
+    .in("status", ["pending", "testing", "running"])
+    .order("created_at", { ascending: true })
+    .limit(1)
+    .maybeSingle();
+  return data ? asJob(data as Record<string, unknown>) : null;
+}
+
+function phaseFor(status: BlastJobStatus): BlastPhase | null {
+  if (status === "pending" || status === "testing") return "test";
+  if (status === "running") return "bulk";
+  return null;
+}
+
+async function markJob(id: string, patch: Record<string, unknown>): Promise<void> {
+  const db = getSupabaseAdmin();
+  if (!db) return;
+  await db
+    .from("sms_blast_jobs")
+    .update({ ...patch, updated_at: new Date().toISOString() })
+    .eq("id", id);
+}
+
+async function finishRecipients(
+  ids: string[],
+  patch: { status: "sent" | "failed" | "skipped"; skip_reason?: string | null; last_error?: string | null; log_id?: string | null },
+): Promise<void> {
+  if (!ids.length) return;
+  const db = getSupabaseAdmin();
+  if (!db) return;
+  await db
+    .from("sms_blast_recipients")
+    .update({
+      ...patch,
+      finished_at: new Date().toISOString(),
+    })
+    .in("id", ids);
+}
+
+async function pendingRemaining(jobId: string, phase: BlastPhase): Promise<number> {
+  const db = getSupabaseAdmin();
+  if (!db) return 0;
+  const { count } = await db
+    .from("sms_blast_recipients")
+    .select("id", { count: "exact", head: true })
+    .eq("job_id", jobId)
+    .eq("phase", phase)
+    .eq("status", "pending");
+  return count || 0;
+}
+
+/**
+ * Claim one chunk from the active blast job and send via sendBatch.
+ * Safe to call every cron tick — no-ops when idle.
+ */
+export async function drainBlastJob(): Promise<BlastDrainResult> {
+  const empty: BlastDrainResult = { ran: false, claimed: 0, sent: 0, failed: 0, skipped: {} };
+  const db = getSupabaseAdmin();
+  if (!db) return { ...empty, reason: "no_db" };
+
+  const job = await activeJob();
+  if (!job) return { ...empty, reason: "idle" };
+
+  // Promo templates must only claim inside the IST promo window. Claiming outside
+  // would hand sendBatch a promotional body that gets deferred into sms_promo_queue,
+  // which lifetime-skips remessages — the opposite of this blast's purpose.
+  const settings = await getSettings();
+  const template = await getTemplate(job.template_id);
+  if (template && isPromoTemplate(template) && !isWithinPromoWindow(settings)) {
+    return {
+      ...empty,
+      ran: false,
+      reason: "outside_promo_window",
+      jobId: job.id,
+      campaignId: job.campaign_id,
+      jobStatus: job.status,
+    };
+  }
+
+  // Arm pending → testing on first touch so operators can seed then walk away.
+  if (job.status === "pending") {
+    await markJob(job.id, { status: "testing", started_at: new Date().toISOString() });
+    job.status = "testing";
+  }
+
+  const phase = phaseFor(job.status);
+  if (!phase) return { ...empty, reason: "inactive_status", jobId: job.id, jobStatus: job.status };
+
+  const limit = Math.max(1, Math.min(job.chunk_size || 120, 250));
+  const { data: claimed, error } = await db.rpc("sms_blast_claim", {
+    p_job_id: job.id,
+    p_phase: phase,
+    p_limit: limit,
+  });
+  if (error) {
+    console.error("[sms_blast] claim failed", error.message);
+    return { ...empty, ran: true, reason: "claim_failed", jobId: job.id, campaignId: job.campaign_id, phase };
+  }
+
+  const rows = (claimed as Record<string, unknown>[] | null) || [];
+  if (!rows.length) {
+    // Test phase exhausted → pause for delivery review (do NOT auto-promote).
+    if (phase === "test") {
+      await markJob(job.id, {
+        status: "paused",
+        meta: {
+          ...job.meta,
+          test_exhausted_at: new Date().toISOString(),
+          await_delivery_review: true,
+        },
+      });
+      return {
+        ran: true,
+        reason: "test_exhausted_paused",
+        jobId: job.id,
+        campaignId: job.campaign_id,
+        phase,
+        claimed: 0,
+        sent: 0,
+        failed: 0,
+        skipped: {},
+        jobStatus: "paused",
+      };
+    }
+    // Bulk exhausted → done.
+    await markJob(job.id, { status: "done", finished_at: new Date().toISOString() });
+    return {
+      ran: true,
+      reason: "bulk_done",
+      jobId: job.id,
+      campaignId: job.campaign_id,
+      phase,
+      claimed: 0,
+      sent: 0,
+      failed: 0,
+      skipped: {},
+      jobStatus: "done",
+    };
+  }
+
+  const registerUrl = (job.register_url || "https://www.namanias.com/webinars").trim();
+  const recipients = rows.map((r) => {
+    const first = String(r.first_name || "").trim() || "Aspirant";
+    return {
+      mobile: String(r.mobile),
+      variables: {
+        first_name: first,
+        name: first,
+        // DLT body uses literal {#var#} for the register URL slot.
+        "#var#": registerUrl,
+        login_url: registerUrl,
+      },
+      relatedEntity: r.lead_id
+        ? { lead_id: String(r.lead_id), student_name: first }
+        : { student_name: first },
+      _rowId: String(r.id),
+    };
+  });
+
+  const batch = await sendBatch({
+    recipients: recipients.map(({ mobile, variables, relatedEntity }) => ({
+      mobile,
+      variables,
+      relatedEntity,
+    })),
+    templateId: job.template_id,
+    sentBy: { type: "ADMIN", userId: "sms-blast-cron" },
+    audienceType: phase === "test" ? "person" : "leads",
+    allowRecentOverride: true,
+    bypassPromoQuietHours: false,
+    campaignId: job.campaign_id,
+    triggerEvent: "manual_webinar_promo_blast",
+  });
+
+  // sendBatch does not return per-recipient ids — mark the whole claimed chunk
+  // from aggregate outcome. Individual sms_logs carry campaign_id for audit.
+  const rowIds = recipients.map((r) => r._rowId);
+  if (batch.aborted) {
+    await finishRecipients(rowIds, {
+      status: "failed",
+      last_error: batch.abortReason || "batch_aborted",
+    });
+  } else if (batch.sent > 0 && batch.failed === 0 && Object.keys(batch.skipped).length === 0) {
+    await finishRecipients(rowIds, { status: "sent" });
+  } else {
+    // Mixed / partial: mark sent when anything went out; leave detail on job meta.
+    // Failed screening is recorded as skipped with a summary reason.
+    const skipKeys = Object.keys(batch.skipped);
+    if (batch.sent > 0) {
+      await finishRecipients(rowIds, { status: "sent" });
+    } else if (skipKeys.length) {
+      await finishRecipients(rowIds, {
+        status: "skipped",
+        skip_reason: skipKeys.map((k) => `${k}:${batch.skipped[k]}`).join(","),
+      });
+    } else {
+      await finishRecipients(rowIds, {
+        status: "failed",
+        last_error: "batch_failed",
+      });
+    }
+  }
+
+  const remaining = await pendingRemaining(job.id, phase);
+  const drainMeta = {
+    ...job.meta,
+    last_drain_at: new Date().toISOString(),
+    last_drain: {
+      phase,
+      claimed: rows.length,
+      sent: batch.sent,
+      failed: batch.failed,
+      skipped: batch.skipped,
+      mode: batch.mode,
+      remaining,
+    },
+  };
+
+  // If test chunk just finished, pause for delivery review.
+  if (phase === "test" && remaining === 0) {
+    await markJob(job.id, {
+      status: "paused",
+      meta: {
+        ...drainMeta,
+        test_exhausted_at: new Date().toISOString(),
+        await_delivery_review: true,
+      },
+    });
+  } else if (phase === "bulk" && remaining === 0) {
+    await markJob(job.id, {
+      status: "done",
+      finished_at: new Date().toISOString(),
+      meta: drainMeta,
+    });
+  } else {
+    await markJob(job.id, { meta: drainMeta });
+  }
+
+  return {
+    ran: true,
+    jobId: job.id,
+    campaignId: job.campaign_id,
+    phase,
+    claimed: rows.length,
+    sent: batch.sent,
+    failed: batch.failed,
+    skipped: batch.skipped,
+    mode: batch.mode,
+    jobStatus: (await activeJob())?.status || job.status,
+  };
+}
