@@ -11,7 +11,8 @@ import { fireAutomationEvent } from "@/lib/journey-automation/events";
 import { drainPromoQueue, hasDuePromoQueueWork } from "@/lib/sms/promoQueue";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+/** 300s so a manual blast chunk (~200 personalized sends) finishes inside one cron tick. */
+export const maxDuration = 300;
 
 /**
  * Hourly (IST top-of-hour) SMS scheduler. ALL jobs no-op unless their auto-rule
