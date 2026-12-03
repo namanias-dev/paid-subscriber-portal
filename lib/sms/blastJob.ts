@@ -40,6 +40,12 @@ export interface BlastDrainResult {
   skipped: Record<string, number>;
   mode?: string;
   jobStatus?: BlastJobStatus;
+  /** How many claim/send loops ran inside this invocation. */
+  rounds?: number;
+}
+
+function mergeSkipped(into: Record<string, number>, from: Record<string, number>): void {
+  for (const [k, v] of Object.entries(from)) into[k] = (into[k] || 0) + v;
 }
 
 function asJob(row: Record<string, unknown>): BlastJobRow {
@@ -348,5 +354,68 @@ export async function drainBlastJob(): Promise<BlastDrainResult> {
     skipped: batch.skipped,
     mode: batch.mode,
     jobStatus: (await activeJob())?.status || job.status,
+    rounds: 1,
   };
+}
+
+/**
+ * Keep claiming/sending chunks until the time budget is spent or the job is
+ * idle/paused/done. One cron invocation can therefore push thousands of
+ * personalized SMS (still per-recipient at the gateway — first_name differs).
+ */
+export async function drainBlastJobBudget(opts?: {
+  /** Soft stop before Vercel kills the function. Default 270s with maxDuration 300. */
+  budgetMs?: number;
+  /** Safety cap on claim rounds per invocation. */
+  maxRounds?: number;
+}): Promise<BlastDrainResult> {
+  const budgetMs = opts?.budgetMs ?? 270_000;
+  const maxRounds = opts?.maxRounds ?? 40;
+  const started = Date.now();
+  const out: BlastDrainResult = {
+    ran: false,
+    claimed: 0,
+    sent: 0,
+    failed: 0,
+    skipped: {},
+    rounds: 0,
+  };
+
+  for (let i = 0; i < maxRounds; i++) {
+    if (Date.now() - started >= budgetMs) {
+      out.reason = out.ran ? "budget_exhausted" : "budget_exhausted_idle";
+      break;
+    }
+    const round = await drainBlastJob();
+    if (!round.ran) {
+      out.reason = round.reason || "idle";
+      out.jobId = round.jobId || out.jobId;
+      out.campaignId = round.campaignId || out.campaignId;
+      out.jobStatus = round.jobStatus || out.jobStatus;
+      break;
+    }
+    out.ran = true;
+    out.rounds = (out.rounds || 0) + 1;
+    out.jobId = round.jobId;
+    out.campaignId = round.campaignId;
+    out.phase = round.phase;
+    out.mode = round.mode;
+    out.jobStatus = round.jobStatus;
+    out.claimed += round.claimed;
+    out.sent += round.sent;
+    out.failed += round.failed;
+    mergeSkipped(out.skipped, round.skipped);
+
+    // Test phase pauses after the first successful drain — stop looping.
+    if (round.phase === "test" || round.jobStatus === "paused" || round.jobStatus === "done") {
+      out.reason = round.jobStatus === "paused" ? "test_exhausted_paused" : round.jobStatus === "done" ? "bulk_done" : undefined;
+      break;
+    }
+    // Nothing claimed (e.g. only invalid mobiles left) — avoid spin.
+    if (round.claimed === 0) {
+      out.reason = round.reason || "nothing_claimed";
+      break;
+    }
+  }
+  return out;
 }
