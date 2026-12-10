@@ -12,7 +12,7 @@ import { formatRegisteredAddress, normalizeCertificateFloor } from "../../lib/st
 import { clericalCorrectionAllowed, correctedSellerDisplay, SELLER_DISPLAY_CORRECTION_REASON } from "../../lib/store/invoice/correct";
 import { GST_STATE_NAME, validateGstin } from "../../lib/store/invoice/gstin";
 import { prepareInvoiceLogo } from "../../lib/store/invoice/logo";
-import { amountInWords, chooseDocumentType, classificationFromSnapshot, computeTaxDocument, localTaxKind, splitTax, taxClassificationConfirmed, taxOnAmount } from "../../lib/store/invoice/tax";
+import { amountInWords, chooseDocumentType, classificationFromSnapshot, computeTaxDocument, fillInvoiceLineFromLiveProduct, localTaxKind, splitTax, taxClassificationConfirmed, taxOnAmount } from "../../lib/store/invoice/tax";
 import { actionRequiredReasons, invoiceStatusLabel, showAdminViewInvoice } from "../../lib/store/adminConsole";
 
 test("invoice numbers reset with the Indian financial year and never reuse a width", () => {
@@ -407,6 +407,72 @@ test("every Economy order paid after the regression classifies from its own snap
   assert.equal(classificationFromSnapshot({ hsn: "49011010", taxTreatment: "exempt" }), null);
   assert.equal(classificationFromSnapshot({ hsn: "4901", taxTreatment: "nil" }), "CONFIRMED");
   assert.equal(classificationFromSnapshot({ hsn: "NA", taxTreatment: "nil" }), null);
+});
+
+test("Geography singles and combos invoice after the live printed-notes profile is confirmed", () => {
+  const geographyProduct = {
+    sku: "NOTES-GEOGRAPHY",
+    hsn_code: "49011010",
+    tax_treatment: "nil",
+    tax_rate_bps: 0,
+    tax_configuration_status: "CONFIRMED",
+  };
+  const geoLine = {
+    name: "Geography Notes",
+    sku: "NOTES-GEOGRAPHY",
+    hsn: null,
+    qty: 1,
+    lineTotalPaise: 199_900,
+    discountPaise: 0,
+    taxTreatment: "nil",
+    taxRateBps: 0,
+    taxConfigurationStatus: classificationFromSnapshot({ hsn: null, taxTreatment: "nil" }),
+  };
+  assert.equal(geoLine.taxConfigurationStatus, null);
+  assert.equal(taxClassificationConfirmed([geoLine]), false);
+  assert.equal(fillInvoiceLineFromLiveProduct(geoLine, { ...geographyProduct, tax_configuration_status: null }).hsn, null);
+  const filled = fillInvoiceLineFromLiveProduct(geoLine, geographyProduct);
+  assert.equal(filled.hsn, "49011010");
+  assert.equal(filled.taxConfigurationStatus, "CONFIRMED");
+  assert.equal(filled.unit, "BOOKS");
+  assert.equal(taxClassificationConfirmed([filled]), true);
+
+  const polity = {
+    name: "Indian Polity Notes",
+    sku: "NOTES-POLITY",
+    hsn: "49011010",
+    qty: 1,
+    lineTotalPaise: 250_000,
+    discountPaise: 0,
+    taxTreatment: "nil",
+    taxRateBps: 0,
+    taxConfigurationStatus: classificationFromSnapshot({ hsn: "49011010", taxTreatment: "nil" }),
+  };
+  const combo = [filled, polity];
+  assert.equal(taxClassificationConfirmed(combo), true);
+  const single = computeTaxDocument({
+    lines: [filled],
+    shippingPaise: 9_900,
+    pricesIncludeTax: true,
+    supplierStateCode: "04",
+    placeOfSupplyCode: "04",
+    chargedTotalPaise: 209_800,
+  });
+  assert.equal(single.roundingPaise, 0);
+  assert.equal(invoiceTotalsAgree(single), true);
+  const mixed = computeTaxDocument({
+    lines: combo,
+    shippingPaise: 9_900,
+    pricesIncludeTax: true,
+    supplierStateCode: "04",
+    placeOfSupplyCode: "07",
+    chargedTotalPaise: 459_800,
+  });
+  assert.equal(mixed.grandTotalPaise, 459_800);
+  assert.equal(mixed.roundingPaise, 0);
+  assert.equal(invoiceTotalsAgree(mixed), true);
+  const issue = readFileSync(join(process.cwd(), "lib/store/invoice/issue.ts"), "utf8");
+  assert.match(issue, /fillInvoiceLineFromLiveProduct/);
 });
 
 test("a discount the invoice cannot show is refused instead of printed as rounding", () => {
