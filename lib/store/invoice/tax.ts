@@ -3,6 +3,7 @@
  * Notes prices are tax-inclusive unless the invoice settings say exclusive.
  * Exempt and nil lines contribute no tax. Rates come from the product snapshot.
  */
+import { PRINTED_NOTES_TAX_PROFILE } from "./profile";
 
 export type TaxTreatment = "exempt" | "nil" | "taxable";
 
@@ -164,6 +165,36 @@ export function classificationFromSnapshot(line: { hsn: string | null; taxTreatm
   const hsn = (line.hsn || "").trim();
   if ((treatment === "nil" || treatment === "taxable") && /^\d{4,8}$/.test(hsn)) return "CONFIRMED";
   return null;
+}
+
+export interface LiveProductTax {
+  sku?: string | null;
+  hsn_code?: string | null;
+  tax_treatment?: string | null;
+  tax_rate_bps?: number | null;
+  tax_configuration_status?: string | null;
+}
+
+/**
+ * A checkout snapshot without HSN (Geography launched that way) can still be
+ * invoiced once the live product is CA-confirmed. Confirmed snapshots are left
+ * unchanged. Unconfirmed products are not guessed.
+ */
+export function fillInvoiceLineFromLiveProduct(line: TaxLineInput, product: LiveProductTax | null | undefined): TaxLineInput {
+  if (line.hsn && line.taxConfigurationStatus === "CONFIRMED") return line;
+  if (!product?.hsn_code || product.tax_configuration_status !== "CONFIRMED") return line;
+  const hsn = String(product.hsn_code).trim();
+  if (!/^\d{4,8}$/.test(hsn)) return line;
+  const treatment = (product.tax_treatment || line.taxTreatment || "").toLowerCase();
+  if (treatment !== "nil" && treatment !== "taxable") return line;
+  return {
+    ...line,
+    hsn,
+    taxTreatment: treatment,
+    taxRateBps: Number(product.tax_rate_bps) || 0,
+    taxConfigurationStatus: "CONFIRMED",
+    unit: hsn === PRINTED_NOTES_TAX_PROFILE.hsn ? PRINTED_NOTES_TAX_PROFILE.unit : line.unit || "NOS",
+  };
 }
 
 /** Production issuance needs an explicit confirmed nil or taxable HSN. Exempt placeholders stay blocked. */

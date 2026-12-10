@@ -4,7 +4,7 @@ import { storeDb } from "../db";
 import { putObject, signGetUrl } from "@/lib/r2";
 import { financialYearLabel, formatInvoiceNumber, invoiceObjectKey } from "./number";
 import { PRINTED_NOTES_TAX_PROFILE } from "./profile";
-import { amountInWords, chooseDocumentType, classificationFromSnapshot, computeTaxDocument, stateCodeFromName, taxClassificationConfirmed, type TaxDocument, type TaxLineInput } from "./tax";
+import { amountInWords, chooseDocumentType, classificationFromSnapshot, computeTaxDocument, fillInvoiceLineFromLiveProduct, stateCodeFromName, taxClassificationConfirmed, type TaxDocument, type TaxLineInput } from "./tax";
 import { renderInvoicePdf, type InvoicePdfModel } from "./pdf";
 import { formatRegisteredAddress } from "./address";
 import { placeOfSupplyFor, pickupTaxSupported } from "./placeOfSupply";
@@ -227,15 +227,9 @@ export async function ensureStoreInvoice(orderId: string, opts?: { namespace?: "
   if (skus.length) {
     const { data: products } = await db.from("store_products").select("sku,hsn_code,tax_treatment,tax_rate_bps,tax_configuration_status").in("sku", skus);
     const bySku = new Map((products || []).map((product) => [product.sku, product]));
-    for (const line of lines) {
-      if (line.hsn && line.taxConfigurationStatus === "CONFIRMED") continue;
-      const product = line.sku ? bySku.get(line.sku) : undefined;
-      if (!product?.hsn_code || product.tax_configuration_status !== "CONFIRMED") continue;
-      line.hsn = product.hsn_code;
-      line.taxTreatment = product.tax_treatment || line.taxTreatment;
-      line.taxRateBps = product.tax_rate_bps || 0;
-      line.taxConfigurationStatus = product.tax_configuration_status;
-      line.unit = product.hsn_code === PRINTED_NOTES_TAX_PROFILE.hsn ? PRINTED_NOTES_TAX_PROFILE.unit : "NOS";
+    for (let i = 0; i < lines.length; i += 1) {
+      const product = lines[i].sku ? bySku.get(lines[i].sku as string) : undefined;
+      lines[i] = fillInvoiceLineFromLiveProduct(lines[i], product);
     }
   }
   const namespace = opts?.namespace || "production";
